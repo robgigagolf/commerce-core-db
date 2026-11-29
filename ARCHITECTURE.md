@@ -51,7 +51,7 @@ This database is the **independent source of truth** for an ecommerce portfolio 
 ### 4.2 Master Product Catalog, Attributes & 3-Model Assemblies (BOM)
 Designed to serve MitFit's clean SKU structure today (including future color/style/size variants) and seamlessly absorb the flagship brand's **3-model-number combined products** without refactoring.
 
-* **`core.products`**: Parent product container (`handle`, `title`, `description`, `product_type`, `status`, `tags`, `attributes JSONB`).
+* **`core.products`**: Parent product container (`product_code` optional internal family code with partial unique index per brand, nullable `handle` with partial unique index where non-null so internal component families do not need fake URL slugs, `title`, `description`, `product_type`, `status`, `tags`, `attributes JSONB`).
 * **`core.product_variants`**: Canonical SKU level.
   * `sku` (unique per brand), `model_number` (internal/manufacturer model reference), `barcode` (UPC/EAN).
   * `option_values JSONB` (e.g., `{"color": "Navy", "size": "L", "style": "Fitted"}`) — supports arbitrary color/style/size attributes cleanly for MitFit and future products.
@@ -60,7 +60,7 @@ Designed to serve MitFit's clean SKU structure today (including future color/sty
     * `'component'`: Stocked raw/individual model number consumed when building an assembled product (e.g., Model A, Model B, Model C).
     * `'bundle'`: Pre-defined kit mapped to fixed components in `core.bom_components`.
     * `'configurable'`: Sold product dynamically assembled from multiple chosen component model numbers at checkout (e.g., 3 selected model numbers combined into 1 ordered item).
-  * `msrp_cents`, `current_cogs_cents` (weighted average or latest landed cost), `weight_grams`, `track_inventory BOOLEAN`.
+  * `msrp_cents`, `current_cogs_cents` (weighted average or latest landed cost), `weight_grams`, `track_inventory BOOLEAN`, `sort_order SMALLINT`, `do_not_order BOOLEAN` (suppresses reorder alerts/suggestions for discontinued or phase-out SKUs).
 * **`core.bom_components`**: Static Bill of Materials for `'bundle'` or standard assembled SKUs (`parent_variant_id`, `component_variant_id`, `quantity_required`).
 * **`core.channel_listings`**: Maps one canonical `variant_id` to each sales channel without overwriting channel-specific pricing or titles:
   * Supports **Shopify** (`external_product_id`, `external_variant_id`), **Amazon** (`asin`, `fnsku`, `external_sku` / Seller SKU, `fulfillment_channel` IN `'FBM' | 'FBA'`), and **TikTok Shop** (`compliance_metadata JSONB`).
@@ -78,7 +78,7 @@ PostgreSQL is the master ledger for inventory.
   * Every stock movement inserts a row with `variant_id`, `location_id`, `quantity_delta` (non-zero integer), `reason` (`'po_receipt'`, `'sale'`, `'component_consumption'`, `'cancellation'`, `'return'`, `'transfer_in'`, `'transfer_out'`, `'cycle_count'`, `'adjustment'`, `'fba_reconciliation'`), `reference_type`, `reference_id`, `unit_cost_cents`, and **`idempotency_key TEXT NOT NULL UNIQUE`**.
 * **`core.inventory_levels`** (Fast Materialized State):
   * Composite PK `(variant_id, location_id)`.
-  * Columns: `on_hand`, `reserved`, `incoming` (open PO qty), `safety_stock`, and generated column `available = GREATEST(on_hand - reserved - safety_stock, 0)`.
+  * Columns: `on_hand`, `reserved`, `incoming` (open PO qty), `safety_stock`, `bin_location` (e.g., `#1BB`, `H3BB`), `reorder_point` (manual par-level reorder trigger), and generated column `available = GREATEST(on_hand - reserved - safety_stock, 0)`.
   * Updated atomically inside the same database transaction/function whenever a row is written to `core.inventory_ledger` or a PO is submitted/received.
 * **`core.inventory_sync_outbox`** (Outbound Channel Push Queue):
   * Whenever `available` changes on an `'internal_master'` location, a trigger/function enqueues target `(channel_id, variant_id, target_quantity)` rows here.
@@ -88,7 +88,7 @@ PostgreSQL is the master ledger for inventory.
 Wires procurement directly into stock levels and accurate landed COGS.
 
 * **`core.vendors`**: Supplier directory per brand (`name`, `code`, `contact_name`, `contact_email`, `payment_terms`, `default_lead_time_days`, `currency`, `notes`).
-* **`core.vendor_skus`**: Links `vendor_id` to `variant_id` with `vendor_sku` (supplier's model/part number), `unit_cost_cents`, `moq` (minimum order quantity), `case_pack_qty`, `lead_time_days`, `is_preferred`.
+* **`core.vendor_skus`**: Links `vendor_id` to `variant_id` with `vendor_sku` (supplier's model/part number), `unit_cost_cents`, `moq` (minimum order quantity), `case_pack_qty`, `lead_time_days`, `target_cover_days` (post-lead-time days-of-cover target, default `30`), `is_preferred`.
 * **`core.purchase_orders`**:
   * `po_number` (unique per brand), `vendor_id`, `destination_location_id`, `status` (`'draft'`, `'submitted'`, `'in_transit'`, `'partially_received'`, `'received'`, `'cancelled'`).
   * `ordered_at`, `expected_at`, `received_at`.

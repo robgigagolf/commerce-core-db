@@ -183,7 +183,7 @@ VALUES (
     ARRAY['training', 'compression', 'core'],
     '{"fabric": "84% Nylon / 16% Elastane", "gsm": 195}'::jsonb
 )
-ON CONFLICT (brand_id, handle) DO UPDATE
+ON CONFLICT (brand_id, handle) WHERE handle IS NOT NULL DO UPDATE
 SET title      = EXCLUDED.title,
     status     = EXCLUDED.status,
     attributes = EXCLUDED.attributes;
