@@ -1,0 +1,19 @@
+{
+  "name": "commerce-core-db",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Commerce Core DB CLI utilities for idempotent catalog, inventory, BOM, and PO CSV imports into Supabase PostgreSQL.",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "import:catalog": "node scripts/import-catalog.mjs",
+    "import:pos": "node scripts/import-pos.mjs"
+  },
+  "dependencies": {
+    "csv-parse": "^5.6.0",
+    "dotenv": "^16.4.7",
+    "pg": "^8.13.1"
+  }
+}

@@ -1,0 +1,21 @@
+# Secrets & local environment files (NEVER commit)
+.env
+.env.local
+.env.*.local
+
+# Node dependencies & logs
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local CSV import data & supplier cost files (NEVER commit)
+data/*
+!data/imports/
+data/imports/*
+!data/imports/.gitkeep
+
+# OS artifacts
+.DS_Store
+Thumbs.db
