@@ -149,8 +149,14 @@ export function cleanStr(val) {
 
 /**
  * Safely convert a USD string/number to integer cents (never floats stored in DB).
+ * Supports accounting parenthesized negatives like "($15,000.00)" when allowNegative is true.
  */
-export function parseUsdToCents(val, fieldName, rowNum, { allowNull = true, defaultVal = null } = {}) {
+export function parseUsdToCents(
+  val,
+  fieldName,
+  rowNum,
+  { allowNull = true, defaultVal = null, allowNegative = false } = {}
+) {
   const s = cleanStr(val);
   if (s === null) {
     if (defaultVal !== null) return defaultVal;
@@ -158,16 +164,46 @@ export function parseUsdToCents(val, fieldName, rowNum, { allowNull = true, defa
     throw new Error(`Row ${rowNum}: required currency field "${fieldName}" is blank.`);
   }
 
-  const cleaned = s.replace(/[$,\s]/g, '');
-  const num = Number(cleaned);
+  let isParenNegative = false;
+  let working = s;
+  if (/^\(.*\)$/.test(working)) {
+    isParenNegative = true;
+    working = working.slice(1, -1);
+  }
+
+  const cleaned = working.replace(/[$,\s]/g, '');
+  let num = Number(cleaned);
   if (!Number.isFinite(num)) {
     throw new Error(`Row ${rowNum}: invalid USD amount "${s}" in "${fieldName}".`);
   }
-  if (num < 0) {
+  if (isParenNegative) {
+    num = -Math.abs(num);
+  }
+  if (!allowNegative && num < 0) {
     throw new Error(`Row ${rowNum}: negative USD amount "${s}" is not allowed in "${fieldName}".`);
   }
 
   return Math.round(num * 100);
+}
+
+/**
+ * Format postal codes safely as TEXT, restoring leading zeros stripped by MS Access/Excel
+ * (e.g. 8-digit US ZIP+4 "28060001" -> "02806-0001", 4-digit "2806" -> "02806").
+ */
+export function formatPostalCode(val) {
+  const s = cleanStr(val);
+  if (s === null) return null;
+  if (/^\d{8}$/.test(s)) {
+    const padded = `0${s}`;
+    return `${padded.slice(0, 5)}-${padded.slice(5)}`;
+  }
+  if (/^\d{9}$/.test(s)) {
+    return `${s.slice(0, 5)}-${s.slice(5)}`;
+  }
+  if (/^\d{4}$/.test(s)) {
+    return `0${s}`;
+  }
+  return s;
 }
 
 /**
@@ -302,23 +338,52 @@ export async function ensureMitFitBaseline(client) {
   const shopifyChannelId = await ensureChannel('shopify', 'mitfit-shopify-us', 'MitFit Shopify US');
   const amazonChannelId = await ensureChannel('amazon', 'mitfit-amazon-us', 'MitFit Amazon US');
 
-  // 3. Locations: MAIN-WH (internal_master) & AMZ-FBA-US (marketplace_managed)
-  const mainWhRes = await client.query(
+  // 3. Locations: MAIN-WH (internal_master, supports portfolio-shared brand_id IS NULL)
+  //    & AMZ-FBA-US (marketplace_managed)
+  const existingMainWh = await client.query(
     `
-    INSERT INTO core.locations (
-        brand_id, code, name, location_type, inventory_authority, country_code, is_active
-    )
-    VALUES ($1, 'MAIN-WH', 'MitFit Main Warehouse', 'warehouse', 'internal_master', 'US', TRUE)
-    ON CONFLICT (brand_id, code) DO UPDATE
-        SET location_type       = EXCLUDED.location_type,
-            inventory_authority = EXCLUDED.inventory_authority,
-            is_active           = TRUE,
-            updated_at          = NOW()
-    RETURNING id
+    SELECT id
+    FROM core.locations
+    WHERE code = 'MAIN-WH'
+      AND (brand_id IS NULL OR brand_id = $1)
+    ORDER BY (brand_id IS NULL) DESC, created_at ASC
+    LIMIT 1
     `,
     [brandId]
   );
-  const mainWarehouseId = mainWhRes.rows[0].id;
+
+  let mainWarehouseId;
+  if (existingMainWh.rows.length > 0) {
+    mainWarehouseId = existingMainWh.rows[0].id;
+    await client.query(
+      `
+      UPDATE core.locations
+      SET location_type       = 'warehouse',
+          inventory_authority = 'internal_master',
+          is_active           = TRUE,
+          updated_at          = NOW()
+      WHERE id = $1
+      `,
+      [mainWarehouseId]
+    );
+  } else {
+    const mainWhRes = await client.query(
+      `
+      INSERT INTO core.locations (
+          brand_id, code, name, location_type, inventory_authority, country_code, is_active
+      )
+      VALUES ($1, 'MAIN-WH', 'MitFit Main Warehouse', 'warehouse', 'internal_master', 'US', TRUE)
+      ON CONFLICT (brand_id, code) DO UPDATE
+          SET location_type       = EXCLUDED.location_type,
+              inventory_authority = EXCLUDED.inventory_authority,
+              is_active           = TRUE,
+              updated_at          = NOW()
+      RETURNING id
+      `,
+      [brandId]
+    );
+    mainWarehouseId = mainWhRes.rows[0].id;
+  }
 
   const fbaRes = await client.query(
     `

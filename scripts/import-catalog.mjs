@@ -385,33 +385,60 @@ async function main() {
         stats.bundleLegacyBinsStored += 1;
       }
 
-      // 1c. Upsert core.vendors by (brand_id, code)
+      // 1c. Upsert core.vendors (reuse portfolio-shared vendor if code exists with brand_id IS NULL)
       let vendorId = null;
       if (item.vendorCode) {
         vendorId = vendorCodeToId.get(item.vendorCode);
         if (!vendorId) {
-          const vendRes = await client.query(
+          const existingVendor = await client.query(
             `
-            INSERT INTO core.vendors (
-                brand_id, code, name, default_lead_time_days, currency, is_active
-            )
-            VALUES ($1, $2, $3, $4, 'USD', TRUE)
-            ON CONFLICT (brand_id, code) DO UPDATE
-            SET name       = CASE
-                                 WHEN EXCLUDED.name <> EXCLUDED.code THEN EXCLUDED.name
-                                 ELSE core.vendors.name
-                             END,
-                updated_at = NOW()
-            RETURNING id
+            SELECT id
+            FROM core.vendors
+            WHERE code = $1
+              AND (brand_id IS NULL OR brand_id = $2)
+            ORDER BY (brand_id IS NULL) DESC, created_at ASC
+            LIMIT 1
             `,
-            [
-              brandId,
-              item.vendorCode,
-              item.vendorName ?? item.vendorCode,
-              item.leadTimeDays ?? 30,
-            ]
+            [item.vendorCode, brandId]
           );
-          vendorId = vendRes.rows[0].id;
+
+          if (existingVendor.rows.length > 0) {
+            vendorId = existingVendor.rows[0].id;
+            if (item.vendorName && item.vendorName !== item.vendorCode) {
+              await client.query(
+                `
+                UPDATE core.vendors
+                SET name       = $2,
+                    updated_at = NOW()
+                WHERE id = $1
+                `,
+                [vendorId, item.vendorName]
+              );
+            }
+          } else {
+            const vendRes = await client.query(
+              `
+              INSERT INTO core.vendors (
+                  brand_id, code, name, default_lead_time_days, currency, is_active
+              )
+              VALUES ($1, $2, $3, $4, 'USD', TRUE)
+              ON CONFLICT (brand_id, code) DO UPDATE
+              SET name       = CASE
+                                   WHEN EXCLUDED.name <> EXCLUDED.code THEN EXCLUDED.name
+                                   ELSE core.vendors.name
+                               END,
+                  updated_at = NOW()
+              RETURNING id
+              `,
+              [
+                brandId,
+                item.vendorCode,
+                item.vendorName ?? item.vendorCode,
+                item.leadTimeDays ?? 30,
+              ]
+            );
+            vendorId = vendRes.rows[0].id;
+          }
           vendorCodeToId.set(item.vendorCode, vendorId);
           stats.vendorsUpserted.add(item.vendorCode);
         }

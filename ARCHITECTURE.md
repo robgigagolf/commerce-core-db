@@ -44,9 +44,13 @@ This database is the **independent source of truth** for an ecommerce portfolio 
 ## 4. Core Domain Design
 
 ### 4.1 Portfolio & Channel Topology
-* **`core.brands`**: Top-level portfolio entities (`mitfit`, future `$2M` brand, etc.).
+* **`core.brands`**: Top-level portfolio entities (`mitfit` / "MitFit", `gigagolf` / "GigaGolf", `pursuit` / "Pursuit", `ashley-elaine` / "Ashley Elaine", and future portfolio brands).
 * **`core.sales_channels`**: Each storefront or marketplace connection per brand. Supported `platform` values: `'shopify'`, `'amazon'`, `'tiktok_shop'`, `'medusa'`, `'bigcommerce'`, `'wholesale'`.
 * **`core.ad_accounts`**: Linked paid media accounts (`meta`, `tiktok_ads`, `google_ads`, `amazon_ads`, `pinterest`).
+* **Cross-Brand Selling Model (Storefront `brand_id` vs. Product-Owner `brand_id`)**:
+  * **Storefront / Channel Brand (`brand_id`)**: On `core.orders`, `core.channel_listings`, and `core.inventory_sync_outbox`, `brand_id` identifies the **selling storefront's brand** (e.g., `gigagolf` when a MitFit SKU is listed and sold on GigaGolf.com). `analytics.v_daily_unit_economics` aggregates revenue, COGS, fees, and ad spend by storefront `orders.brand_id`.
+  * **Product-Owner Brand (`brand_id`)**: On `core.products`, `core.product_variants`, `core.inventory_levels`, `core.inventory_ledger`, `core.order_items`, `core.order_item_components`, `core.purchase_order_items`, and `core.po_receipts`, `brand_id` identifies the **SKU/product owner's brand** (e.g., `mitfit`, `gigagolf`, `pursuit`, `ashley-elaine`), enabling cross-brand storefront orders, cross-brand BOM kits, and clean product-brand margin/inventory rollups.
+  * **Portfolio-Shared Infrastructure (`brand_id IS NULL`)**: Physical warehouses (`MAIN-WH`), shared suppliers (e.g., vendor `130`), and multi-brand container POs use `brand_id IS NULL`. Whenever stock changes at an `internal_master` warehouse, `core.enqueue_inventory_sync()` pushes updates to **every active, sync-enabled, non-FBA channel listing for that `variant_id` across all brands**.
 
 ### 4.2 Master Product Catalog, Attributes & 3-Model Assemblies (BOM)
 Designed to serve MitFit's clean SKU structure today (including future color/style/size variants) and seamlessly absorb the flagship brand's **3-model-number combined products** without refactoring.
@@ -69,13 +73,13 @@ Designed to serve MitFit's clean SKU structure today (including future color/sty
 ### 4.3 Inventory Source of Truth, Multi-Location & Outbound Sync
 PostgreSQL is the master ledger for inventory.
 
-* **`core.locations`**: Physical and virtual stock pools per brand.
+* **`core.locations`**: Physical and virtual stock pools (`brand_id` nullable for portfolio-shared warehouses like `MAIN-WH`, or brand-scoped for marketplace accounts).
   * `location_type`: `'warehouse'`, `'3pl'`, `'marketplace_fba'`, `'marketplace_fbt'`, `'retail'`.
   * `inventory_authority`:
     * `'internal_master'` — PostgreSQL owns the count and pushes availability outbound to Shopify, Amazon FBM, TikTok Shop, etc.
     * `'marketplace_managed'` — Marketplace physically holds stock (e.g., Amazon FBA); PostgreSQL tracks inbound transfers and reconciles balances from marketplace inventory reports.
 * **`core.inventory_ledger`** (Append-Only Audit Log):
-  * Every stock movement inserts a row with `variant_id`, `location_id`, `quantity_delta` (non-zero integer), `reason` (`'po_receipt'`, `'sale'`, `'component_consumption'`, `'cancellation'`, `'return'`, `'transfer_in'`, `'transfer_out'`, `'cycle_count'`, `'adjustment'`, `'fba_reconciliation'`), `reference_type`, `reference_id`, `unit_cost_cents`, and **`idempotency_key TEXT NOT NULL UNIQUE`**.
+  * Every stock movement inserts a row with `variant_id`, `location_id`, `quantity_delta` (non-zero integer), `reason` (`'po_receipt'`, `'sale'`, `'component_consumption'`, `'cancellation'`, `'return'`, `'transfer_in'`, `'transfer_out'`, `'cycle_count'`, `'adjustment'`, `'fba_reconciliation'`, `'defective'`, `'damaged'`), `reference_type`, `reference_id`, `unit_cost_cents`, and **`idempotency_key TEXT NOT NULL UNIQUE`**.
 * **`core.inventory_levels`** (Fast Materialized State):
   * Composite PK `(variant_id, location_id)`.
   * Columns: `on_hand`, `reserved`, `incoming` (open PO qty), `safety_stock`, `bin_location` (e.g., `#1BB`, `H3BB`), `reorder_point` (manual par-level reorder trigger), and generated column `available = GREATEST(on_hand - reserved - safety_stock, 0)`.
@@ -84,20 +88,26 @@ PostgreSQL is the master ledger for inventory.
   * Whenever `available` changes on an `'internal_master'` location, a trigger/function enqueues target `(channel_id, variant_id, target_quantity)` rows here.
   * Sync workers (Supabase Edge Functions or n8n) drain this outbox with retry/backoff to update Shopify Inventory Levels and Amazon FBM listings—keeping channel APIs completely decoupled from database transactions.
 
-### 4.4 Vendors & Purchase Orders (Inbound Supply Chain)
-Wires procurement directly into stock levels and accurate landed COGS.
+### 4.4 Vendors, Portfolio Procurement & Inbound Supply Chain
+Wires procurement directly into stock levels and accurate landed COGS, supporting both brand-scoped and **portfolio-shared** (`brand_id IS NULL`) suppliers, warehouses, and multi-brand container POs.
 
-* **`core.vendors`**: Supplier directory per brand (`name`, `code`, `contact_name`, `contact_email`, `payment_terms`, `default_lead_time_days`, `currency`, `notes`).
+* **`core.vendors`**: Supplier directory (`brand_id` nullable for portfolio-shared suppliers; `name`, `code`, `account_number`, `contact_name`, `contact_email`, `phone`, `address`, `city`, `state_province`, `postal_code` as `TEXT` to preserve leading zeros, `country`, `country_of_origin`, `payment_terms`, `default_lead_time_days`, `currency`, `notes`).
 * **`core.vendor_skus`**: Links `vendor_id` to `variant_id` with `vendor_sku` (supplier's model/part number), `unit_cost_cents`, `moq` (minimum order quantity), `case_pack_qty`, `lead_time_days`, `target_cover_days` (post-lead-time days-of-cover target, default `30`), `is_preferred`.
 * **`core.purchase_orders`**:
-  * `po_number` (unique per brand), `vendor_id`, `destination_location_id`, `status` (`'draft'`, `'submitted'`, `'in_transit'`, `'partially_received'`, `'received'`, `'cancelled'`).
-  * `ordered_at`, `expected_at`, `received_at`.
-  * Cost tracking: `subtotal_cents`, `freight_cents`, `duties_tariffs_cents`, `other_fees_cents` (enables landed COGS allocation).
+  * `po_number` (unique per brand, or portfolio-unique when `brand_id IS NULL` for multi-brand container POs), `vendor_id`, `destination_location_id`, `status` (`'draft'`, `'submitted'`, `'in_transit'`, `'partially_received'`, `'received'`, `'cancelled'`).
+  * Lifecycle & logistics: `ordered_at`, `shipped_at`, `expected_at`, `received_at`, `reconciled_at`, `transit_method`, `tracking_number`, `vendor_invoice_number`, `payment_notes`.
+  * Cost tracking: `subtotal_cents`, `vendor_shipping_cents`, `freight_cents`, `duties_tariffs_cents`, `other_fees_cents` (enables landed COGS allocation).
 * **`core.purchase_order_items`**:
-  * `purchase_order_id`, `variant_id`, `vendor_sku_snapshot`, `qty_ordered`, `qty_received`, `unit_cost_cents`, `allocated_landed_cost_cents`.
+  * `purchase_order_id`, `brand_id NOT NULL` (isolates each SKU's brand even inside a shared container PO), `variant_id`, `vendor_sku_snapshot`, `line_description`, `qty_ordered`, `qty_received`, `qty_backordered`, `unit_cost_cents`, `expected_unit_cost_cents`, `actual_unit_cost_cents`, `allocated_landed_cost_cents`.
+* **`core.po_shipments`**:
+  * Tracks partial shipments against a single parent PO (`purchase_order_id`, `shipment_number`, `legacy_po_number` for collapsed split backorder POs, `transit_method`, `tracking_number`, `vendor_invoice_number`, `vendor_shipping_cents`, `shipped_at`, `expected_at`, `received_at`, `reconciled_at`).
 * **`core.po_receipts`**:
-  * Logs partial or full receiving events against a PO item (`po_item_id`, `qty_received`, `received_at`, `received_by`, `notes`).
-  * **Atomic DB Function (`core.receive_po_item`)**: Validates quantities, inserts a `po_receipt`, decrements `incoming`, writes a `'po_receipt'` entry to `core.inventory_ledger`, increments `on_hand`, recalculates weighted-average `current_cogs_cents` on `core.product_variants`, and enqueues outbound stock updates in `core.inventory_sync_outbox`.
+  * Logs partial or full receiving events against a PO item and optional `po_shipment_id` (`po_item_id`, `po_shipment_id`, `qty_received`, `received_at`, `received_by`, `notes`).
+  * **Atomic DB Function (`core.receive_po_item`)**: Validates quantities, inserts a `po_receipt` (with optional `po_shipment_id`), decrements `incoming` for the line item's `brand_id`, writes a `'po_receipt'` entry to `core.inventory_ledger`, increments `on_hand`, recalculates weighted-average `current_cogs_cents` on `core.product_variants`, and enqueues outbound stock updates in `core.inventory_sync_outbox`.
+* **`core.po_payments`**:
+  * Tracks vendor deposits, balance payments, credit memos, and refunds (`vendor_id`, optional `purchase_order_id`, `legacy_po_number`, `payment_type` IN `'deposit' | 'balance' | 'credit_memo' | 'refund'`, `invoice_number`, positive `amount_cents`, `paid_at`, `reconciled_at`, `description`, `notes`) — replacing legacy negative-amount deposit POs.
+* **`core.po_landed_costs`**:
+  * Captures third-party ocean/air freight, duties/tariffs, drayage, and brokerage bills (`purchase_order_id`, optional `po_shipment_id`, `payee_vendor_id`, `cost_type`, `invoice_number`, `amount_cents`, `allocation_method` IN `'value' | 'weight' | 'quantity'`, `paid_at`).
 
 ### 4.5 Customers & Strictly Isolated PII Vault
 * **`core.customers`**: Anonymized analytical anchor (`id`, `brand_id`, `email_hash` SHA-256 of normalized lowercase email with partial unique index where non-null, `country_code`, `region_code`, `marketing_opt_in`, `first_order_at`). Allows NULL `email_hash` so masked Amazon/TikTok buyer records ingest cleanly.
