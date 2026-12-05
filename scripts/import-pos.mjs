@@ -127,24 +127,30 @@ function normalizeCsvRow(row) {
   const boFromPo = getField(row, ['BO from PO', 'BOFromPO', 'bo_from_po', 'parent_po_number']);
 
   const vendorCode = getField(row, [
-    'VendorID', 'Vendor ID', 'VendorCode', 'VenderID', 'Vender ID', 'vendor_code', 'vender_code',
+    'SupplierID', 'Supplier ID', 'VendorID', 'Vendor ID', 'VendorCode', 'VenderID', 'Vender ID', 'vendor_code', 'vender_code',
   ]);
   if (!vendorCode) {
-    throw new Error(`Row ${rowNum} (PO ${poNumber}): missing required vendor code ("VendorID" or "vendor_code").`);
+    throw new Error(
+      `Row ${rowNum} (PO ${poNumber}): missing required vendor code ("SupplierID", "VendorID", or "vendor_code").`
+    );
   }
 
   const vendorName = getField(row, [
-    'VendorName', 'Vendor Name', 'CompanyName', 'Vendor', 'vendor_name', 'vender_name',
+    'SupplierName', 'Supplier Name', 'VendorName', 'Vendor Name', 'CompanyName', 'Vendor', 'vendor_name', 'vender_name',
   ]);
   const vendorAccountNumber = getField(row, [
-    'AccountNumber', 'Account Number', 'AccountNo', 'Account #', 'account_number',
+    'Account Number', 'AccountNumber', 'AccountNo', 'Account #', 'account_number',
   ]);
-  const vendorPhone = getField(row, ['Phone', 'PhoneNumber', 'Phone Number', 'phone']);
+  const vendorContactName = getField(row, ['ContactName', 'Contact Name', 'contact_name']);
+  const vendorContactEmail = getField(row, ['EmailAddress', 'Email Address', 'ContactEmail', 'contact_email', 'email']);
+  const vendorPhone = getField(row, ['PhoneNumber', 'Phone Number', 'Phone', 'phone']);
   const vendorAddress = getField(row, ['Address', 'Address1', 'Street', 'address']);
   const vendorCity = getField(row, ['City', 'city']);
-  const vendorState = getField(row, ['State', 'StateProvince', 'State/Province', 'state_province']);
+  const vendorState = getField(row, [
+    'StateOrProvince', 'State Or Province', 'State', 'StateProvince', 'State/Province', 'state_province',
+  ]);
   const vendorPostalCode = formatPostalCode(
-    getField(row, ['Zip', 'ZipCode', 'Zip Code', 'PostalCode', 'Postal Code', 'postal_code'])
+    getField(row, ['PostalCode', 'Postal Code', 'Zip', 'ZipCode', 'Zip Code', 'postal_code'])
   );
   const rawCountry = getField(row, ['Country', 'country']);
   const rawCountryOfOrigin = getField(row, [
@@ -158,7 +164,9 @@ function normalizeCsvRow(row) {
       rawCountryOfOrigin,
     });
 
-  const sku = getField(row, ['ComModelNumber', 'ModelNumber', 'Model Number', 'sku']);
+  const rawSku = getField(row, ['ComModelNumber', 'ModelNumber', 'Model Number', 'sku']);
+  // Access exports sometimes encode blank deposit model numbers as "NA" or "N/A"
+  const sku = rawSku && !/^n\/?a$/i.test(rawSku) ? rawSku : null;
   const lineDescription = getField(row, [
     'Desc', 'Description', 'ItemDesc', 'Item Description', 'line_description',
   ]);
@@ -182,7 +190,7 @@ function normalizeCsvRow(row) {
     { allowNull: true, allowNegative: true }
   );
 
-  // Deposit row detection: ComModelNumber blank AND PriceCharged < 0
+  // Deposit row detection: ComModelNumber blank (or "NA") AND PriceCharged < 0
   const isDepositRow = !sku && priceChargedCents !== null && priceChargedCents < 0;
 
   const qtyOrdered = parseIntSafe(
@@ -197,6 +205,13 @@ function normalizeCsvRow(row) {
     'Backorder Quantity',
     rowNum,
     { defaultVal: 0, min: 0 }
+  );
+
+  const numReceivedRaw = parseIntSafe(
+    getField(row, ['NumReceived', 'Num Received', 'num_received']),
+    'NumReceived',
+    rowNum,
+    { defaultVal: null, min: 0 }
   );
 
   const allocatedLandedCostCents = parseUsdToCents(
@@ -217,8 +232,8 @@ function normalizeCsvRow(row) {
     rowNum
   );
   const expectedAt = parseTimestamp(
-    getField(row, ['DateExpected', 'Expected Date', 'expected_at', 'expected_date', 'eta']),
-    'DateExpected',
+    getField(row, ['DateExpectedLatest', 'DateExpected', 'Expected Date', 'expected_at', 'expected_date', 'eta']),
+    'DateExpectedLatest',
     rowNum
   );
   const receivedAt = parseTimestamp(
@@ -236,10 +251,10 @@ function normalizeCsvRow(row) {
     'TransitMethod', 'Transit Method', 'ShipVia', 'Ship Via', 'transit_method',
   ]);
   const trackingNumber = getField(row, [
-    'TrackingNumber', 'Tracking Number', 'Tracking', 'tracking_number',
+    'TrackingNum', 'TrackingNumber', 'Tracking Number', 'Tracking', 'tracking_number',
   ]);
   const vendorInvoiceNumber = getField(row, [
-    'InvoiceNumber', 'Invoice Number', 'VendorInvoice', 'Vendor Invoice', 'Invoice', 'vendor_invoice_number', 'invoice_number',
+    'Invoice Number', 'InvoiceNumber', 'VendorInvoice', 'Vendor Invoice', 'Invoice', 'vendor_invoice_number', 'invoice_number',
   ]);
   const vendorShippingCents = parseUsdToCents(
     getField(row, [
@@ -285,6 +300,8 @@ function normalizeCsvRow(row) {
       code: vendorCode,
       name: vendorName,
       accountNumber: vendorAccountNumber,
+      contactName: vendorContactName,
+      contactEmail: vendorContactEmail,
       phone: vendorPhone,
       address: vendorAddress,
       city: vendorCity,
@@ -315,6 +332,7 @@ function normalizeCsvRow(row) {
     lineDescription,
     qtyOrdered,
     qtyBackordered,
+    numReceivedRaw,
     priceExpectedCents,
     priceChargedCents,
     allocatedLandedCostCents,
@@ -419,13 +437,15 @@ async function upsertSharedVendor(client, vendorInfo, vendorCache) {
       SET brand_id          = NULL,
           name              = COALESCE($2, name),
           account_number    = COALESCE($3, account_number),
-          phone             = COALESCE($4, phone),
-          address           = COALESCE($5, address),
-          city              = COALESCE($6, city),
-          state_province    = COALESCE($7, state_province),
-          postal_code       = COALESCE($8, postal_code),
-          country           = COALESCE($9, country),
-          country_of_origin = COALESCE($10, country_of_origin),
+          contact_name      = COALESCE($4, contact_name),
+          contact_email     = COALESCE($5, contact_email),
+          phone             = COALESCE($6, phone),
+          address           = COALESCE($7, address),
+          city              = COALESCE($8, city),
+          state_province    = COALESCE($9, state_province),
+          postal_code       = COALESCE($10, postal_code),
+          country           = COALESCE($11, country),
+          country_of_origin = COALESCE($12, country_of_origin),
           is_active         = TRUE,
           updated_at        = NOW()
       WHERE id = $1
@@ -434,6 +454,8 @@ async function upsertSharedVendor(client, vendorInfo, vendorCache) {
         vendorId,
         vendorInfo.name,
         vendorInfo.accountNumber,
+        vendorInfo.contactName,
+        vendorInfo.contactEmail,
         vendorInfo.phone,
         vendorInfo.address,
         vendorInfo.city,
@@ -451,6 +473,8 @@ async function upsertSharedVendor(client, vendorInfo, vendorCache) {
           code,
           name,
           account_number,
+          contact_name,
+          contact_email,
           phone,
           address,
           city,
@@ -461,13 +485,15 @@ async function upsertSharedVendor(client, vendorInfo, vendorCache) {
           currency,
           is_active
       )
-      VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'USD', TRUE)
+      VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'USD', TRUE)
       RETURNING id
       `,
       [
         vendorInfo.code,
         vendorInfo.name ?? vendorInfo.code,
         vendorInfo.accountNumber,
+        vendorInfo.contactName,
+        vendorInfo.contactEmail,
         vendorInfo.phone,
         vendorInfo.address,
         vendorInfo.city,
